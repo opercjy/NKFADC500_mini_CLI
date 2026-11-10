@@ -108,67 +108,104 @@ void Fadc500Device::SafeAlignADC500() {
 }
 
 bool Fadc500Device::SafeAlignDRAM() {
-    // Replicates vendor NKFADC500_ADCALIGN_DRAM (NoticeNKFADC500.c:597-696) with explicit lane status verification
+    // Replicates vendor NKFADC500_ADCALIGN_DRAM (NoticeNKFADC500.c:597-696) while selecting the widest
+    // valid eye across all 32 taps and verifying all 8 byte-lanes after settling (prevents cold-boot bitslips).
     if (!EnableDramWithTimeout(true)) {
         return false;
     }
 
-    NKFADC500write_DRAMTEST(fSid, 1);
-    NKFADC500send_ADCCAL(fSid);
-    NKFADC500write_DRAMTEST(fSid, 2);
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        NKFADC500write_DRAMTEST(fSid, 1);
+        NKFADC500send_ADCCAL(fSid);
+        usleep(1000);
+        NKFADC500write_DRAMTEST(fSid, 2);
 
-    int alignedLanes = 0;
-    for (unsigned long lane = 0; lane < 8; ++lane) {
-        int count = 0;
-        int sum = 0;
-        int flag = 0;
+        int alignedLanes = 0;
+        for (unsigned long lane = 0; lane < 8; ++lane) {
+            int curCount = 0;
+            int curSum = 0;
+            unsigned long curPat = 0;
+            int bestCount = 0;
+            int bestSum = 0;
 
-        for (unsigned long dly = 0; dly < 32; ++dly) {
-            NKFADC500write_DRAMDLY(fSid, lane, dly);
+            for (unsigned long dly = 0; dly < 32; ++dly) {
+                NKFADC500write_DRAMDLY(fSid, lane, dly);
+                NKFADC500write_DRAMTEST(fSid, 3);
+                const unsigned long pattern = NKFADC500read_DRAMTEST(fSid, lane);
+
+                const bool match =
+                    (pattern == 0xFFAA5500UL) || (pattern == 0xAA5500FFUL) ||
+                    (pattern == 0x5500FFAAUL) || (pattern == 0x00FFAA55UL);
+
+                if (match) {
+                    if (curCount == 0 || pattern == curPat) {
+                        curCount += 1;
+                        curSum += static_cast<int>(dly);
+                        curPat = pattern;
+                    } else {
+                        curCount = 1;
+                        curSum = static_cast<int>(dly);
+                        curPat = pattern;
+                    }
+                    if (curCount > bestCount) {
+                        bestCount = curCount;
+                        bestSum = curSum;
+                    }
+                } else {
+                    curCount = 0;
+                    curSum = 0;
+                    curPat = 0;
+                }
+            }
+
+            const unsigned long gdly = (bestCount > 0) ? static_cast<unsigned long>(bestSum / bestCount) : 9UL;
+            NKFADC500write_DRAMDLY(fSid, lane, gdly);
+            usleep(100);
+            // Flush one read after jumping IODELAY tap across transition boundary
             NKFADC500write_DRAMTEST(fSid, 3);
-            const unsigned long pattern = NKFADC500read_DRAMTEST(fSid, lane);
+            (void)NKFADC500read_DRAMTEST(fSid, lane);
 
-            const bool match =
-                (pattern == 0xFFAA5500UL) || (pattern == 0xAA5500FFUL) ||
-                (pattern == 0x5500FFAAUL) || (pattern == 0x00FFAA55UL);
+            bool laneAligned = false;
+            for (int bitslip = 0; bitslip < 8; ++bitslip) {
+                NKFADC500write_DRAMTEST(fSid, 3);
+                const unsigned long p1 = NKFADC500read_DRAMTEST(fSid, lane);
+                NKFADC500write_DRAMTEST(fSid, 3);
+                const unsigned long p2 = NKFADC500read_DRAMTEST(fSid, lane);
+                if (p1 == 0xFFAA5500UL && p2 == 0xFFAA5500UL) {
+                    laneAligned = true;
+                    break;
+                }
+                NKFADC500write_BITSLIP(fSid, lane);
+                usleep(50);
+            }
 
-            if (match) {
-                count += 1;
-                sum += static_cast<int>(dly);
-                if (count > 4) flag = 1;
-            } else if (flag) {
-                break;
+            if (laneAligned) {
+                alignedLanes++;
             } else {
-                count = 0;
-                sum = 0;
+                ELog::Print(ELog::WARNING, Form("[DRAM ALIGN] Retry needed on DRAM byte-lane %lu (tap=%lu)", lane, gdly));
             }
         }
 
-        const unsigned long gdly = (count > 0) ? static_cast<unsigned long>(sum / count) : 9UL;
-        NKFADC500write_DRAMDLY(fSid, lane, gdly);
-
-        bool laneAligned = false;
-        for (int bitslip = 0; bitslip < 4; ++bitslip) {
-            NKFADC500write_DRAMTEST(fSid, 3);
-            const unsigned long pattern = NKFADC500read_DRAMTEST(fSid, lane);
-            if (pattern == 0xFFAA5500UL) {
-                laneAligned = true;
-                break;
+        // Cross-check all 8 lanes simultaneously after fresh pattern fill
+        NKFADC500write_DRAMTEST(fSid, 2);
+        NKFADC500write_DRAMTEST(fSid, 3);
+        int verifiedLanes = 0;
+        for (unsigned long lane = 0; lane < 8; ++lane) {
+            if (NKFADC500read_DRAMTEST(fSid, lane) == 0xFFAA5500UL) {
+                verifiedLanes++;
             }
-            NKFADC500write_BITSLIP(fSid, lane);
         }
 
-        if (laneAligned) {
-            alignedLanes++;
-        } else {
-            ELog::Print(ELog::ERROR, Form("[DRAM ALIGN] Failed to align DRAM byte-lane %lu (tap=%lu)!", lane, gdly));
+        NKFADC500write_DRAMTEST(fSid, 0);
+        if (alignedLanes == 8 && verifiedLanes == 8) {
+            ELog::Print(ELog::INFO, "[DRAM ALIGN] 8 / 8 onboard DRAM byte-lanes aligned and verified.");
+            return true;
         }
     }
 
     NKFADC500write_DRAMTEST(fSid, 0);
-    ELog::Print((alignedLanes == 8) ? ELog::INFO : ELog::WARNING,
-                Form("[DRAM ALIGN] %d / 8 onboard DRAM byte-lanes aligned.", alignedLanes));
-    return alignedLanes == 8;
+    ELog::Print(ELog::ERROR, "[DRAM ALIGN] Failed to verify all 8 onboard DRAM byte-lanes after 3 attempts!");
+    return false;
 }
 
 void Fadc500Device::VerifyRegistersAndLogPedestals(FadcBD* bdConfig) {
@@ -254,7 +291,6 @@ void Fadc500Device::Initialize(FadcBD* bdConfig) {
     NKFADC500resetTIMER(fSid);
     NKFADC500reset(fSid);
     SafeAlignADC500();
-    SafeAlignDRAM();
 
     NKFADC500write_PTRIG(fSid, static_cast<unsigned long>(
         std::clamp(bdConfig->GetPTRIG(), 0, NoticeFadc500Spec::kMaxPtrigMs)));
@@ -267,7 +303,9 @@ void Fadc500Device::Initialize(FadcBD* bdConfig) {
     }
 
     NKFADC500write_RL(fSid, static_cast<unsigned long>(normRl));
-    EnableDramWithTimeout(true);
+    // Align DRAM after RL/CW setup; SafeAlignDRAM() enables DRAMON(1) internally,
+    // so never toggle DRAMON(0->1) again after SafeAlignDRAM() or DDR bitslip phases can reset!
+    SafeAlignDRAM();
 
     // Explicitly program ZEROSUP register (0x20000016) so stale state from prior sessions never persists
     NKFADC500write_ZEROSUP(fSid, 1, static_cast<unsigned long>(std::clamp(bdConfig->GetZEROSUP(), 0, 0x0F)));
