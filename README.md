@@ -5,7 +5,7 @@
 [![Hardware](https://img.shields.io/badge/Digitizer-Notice_NKFADC500--4_(500_MS%2Fs,_12--bit)-D55E00?style=for-the-badge)](http://www.noticekorea.com/)
 [![C++17 & ROOT 6](https://img.shields.io/badge/Engine-C%2B%2B17_%7C_CERN_ROOT_6-009E73?style=for-the-badge&logo=cplusplus&logoColor=white)](https://root.cern/)
 [![PySide6 GUI](https://img.shields.io/badge/GUI-PySide6_(Qt6)_%2B_Okabe--Ito_Palette-E69F00?style=for-the-badge&logo=qt&logoColor=black)](https://wiki.qt.io/Qt_for_Python)
-[![Verification](https://img.shields.io/badge/Verification-4--Stage_E2E_Verified_(Argon)-CC79A7?style=for-the-badge)](#9-인공지능-활용-선언-declaration-of-ai-use-in-staticdynamic-verification)
+[![Verification](https://img.shields.io/badge/Verification-4--Stage_E2E_Verified_(Carbon)-CC79A7?style=for-the-badge)](#9-인공지능-활용-선언-declaration-of-ai-use-in-staticdynamic-verification)
 
 > **[Notice Hardware Maintenance & Development Declaration — Target Hardware Revision: Legacy Desktop Mini Box]**  
 > 본 프레임워크는 **Notice Korea**의 `NKFADC500` 제품군 중 **이전 버전(구형/초기형 독립 탁상용 미니 박스 리비전, Legacy Standalone Desktop Mini Box Revision)**과 해당 로우 레벨 API(`libnkusb`, `libusb3com`, `libNoticeNKFADC500`)를 기반으로 작성되었습니다. 고에너지 물리(HEP)·핵물리·방사선 검출기 실험의 장기 운용과 고율 트리거(High-Rate Trigger & Noise) 환경에서도 장비가 무결하게 동작할 수 있도록, 연구자 주도하에 C++17 코어 아키텍처 재설계, 하드웨어 설정 객체(`RunInfo`/`FadcBD`) 직렬화, 64-bit FPGA 패킷 디코딩 정밀화, 및 지속적인 유지보수(Maintenance)가 이루어지고 있는 독립 오픈소스 프로젝트입니다.
@@ -22,7 +22,7 @@
 6. [`PROD` ROOT 트리 스키마 및 내장 메타데이터 객체](#6-prod-root-트리-스키마-및-내장-메타데이터-객체)
 7. [오프라인 물리 분석 매크로 (SPE, Compton Edge, PSD)](#7-오프라인-물리-분석-매크로-spe-compton-edge-psd)
 8. [정적/동적 코드 분석 및 4단계 E2E 무결성 검증 요약](#8-정적동적-코드-분석-및-4단계-e2e-무결성-검증-요약)
-9. [인공지능 활용 선언 (Declaration of AI Use — `Argon` Model)](#9-인공지능-활용-선언-declaration-of-ai-use-in-staticdynamic-verification)
+9. [인공지능 활용 선언 (Declaration of AI Use — `Carbon` Model)](#9-인공지능-활용-선언-declaration-of-ai-use-in-staticdynamic-verification)
 10. [감사의 글 (Acknowledgements)](#10-감사의-글-acknowledgements)
 11. [GUI 마스터 패널 및 실측 분석 화면 (Experimental Screenshots)](#11-gui-마스터-패널-및-실측-분석-화면-uiux--experimental-screenshots)
 12. [저자 및 인공지능 보조 정보 (Author & AI Verification Assistant)](#12-저자-및-인공지능-보조-정보-author--ai-verification-assistant)
@@ -474,12 +474,12 @@ printf("Ch0 THR = %d ADC, DLY = %d ns, HW PED = %d ADC\n", bd->GetTHR(0), bd->Ge
 
 ## 9. 인공지능 활용 선언 (Declaration of AI Use in Static/Dynamic Verification)
 
-본 프로젝트의 하드웨어 제어 아키텍처 설계, 물리 분석 알고리즘 구현, 및 실험 데이터 검증은 연구자(Author)의 직접적인 주도하에 수행되었습니다. 소프트웨어의 신뢰성과 코드 무결성을 극대화하기 위해, 연구자는 **Google Antigravity (`agy`)** 에이전틱 환경의 **Argon (`Argon`)** 모델을 아래의 **정적/동적 코드 분석 및 교차 검증 도구**로 활용하였습니다:
+본 프로젝트의 하드웨어 제어 아키텍처 설계, 물리 분석 알고리즘 구현, 및 실험 데이터 검증은 연구자(Author)의 직접적인 주도하에 수행되었습니다. 소프트웨어의 신뢰성과 코드 무결성을 극대화하기 위해, 연구자는 **Google Antigravity (`agy`)** 에이전틱 환경의 **Carbon (`Carbon`)** 모델을 아래의 **정적/동적 코드 분석 및 교차 검증 도구**로 활용하였습니다:
 
-1. **정적 코드 분석 및 벤더 SDK 규격 대조 (Static Code Analysis & Hardware Spec Auditing)**:
-   - **Argon** 모델을 활용하여 C++17 코어(`frontend_nkfadc500`, `production_nkfadc_500`), Notice Korea 로우레벨 C SDK(`NoticeNKFADC500.c`, `usb3com.c`), 및 PySide6 GUI 스크립트 전반의 메모리 수명주기(Rule-of-5), 멀티스레드 동기화(Post-Stop Tail Drain 및 2 ms FPGA 파이프라인 안정화), 레지스터 유효 경계(`NoticeFadc500Spec.hh`), 64-bit 타이밍 오버플로, 및 `RunInfo`/`FadcBD` 객체 직렬화 파이프라인을 전수 정적 분석하고 리팩터링하였습니다.
+1. **정적 코드 분석 및 벤더 SDK·DSP 규격 대조 (Static Code Analysis & Hardware/DSP Spec Auditing)**:
+   - **Carbon** 모델을 활용하여 C++17 코어(`frontend_nkfadc500`, `production_nkfadc_500`, `online_nkfadc500`), Notice Korea 로우레벨 C SDK(`NoticeNKFADC500.c`, `usb3com.c`), 및 PySide6 GUI 스크립트 전반의 메모리 수명주기(Rule-of-5), 멀티스레드 동기화(Post-Stop Tail Drain 및 2 ms FPGA 파이프라인 안정화), 레지스터 유효 경계(`NoticeFadc500Spec.hh`), 24-bit TCB 타이밍 롤오버 언래핑(`TcbTimestampUnwrapper`), 서브샘플 50% 디지털 CFD(`CfdTime_Ch*`), 부호 보존 선형 `PSD` 및 확장 게이트 적분(`Qtotal*`/`Qtail*`/`PsdRatio*`), 12-bit ADC 레일 클리핑 감지(`IsClipped_Ch*`, `NSatSamples_Ch*`), 콜드 부트 8-레인 `SDRAM` 아이 정렬(`SafeAlignDRAM`), `CAEN` ASCII TCP 분할 패킷 재조립, `OnlineMonitorTab` 스트림 재동기화, 및 `RunInfo`/`FadcBD` 객체 직렬화 파이프라인을 전수 정적 분석하고 리팩터링하였습니다.
 2. **종단간 동적 회귀 검증 및 물리 스케일 감사 (Dynamic E2E Regression & Physics Calibration Testing)**:
-   - **Argon** 모델을 통해 합성 FPGA 바이너리 스트림 생성부터 ROOT `PROD` 트리 및 `RunInfo`/`FadcBD` 객체 직렬화, 4종의 오프라인 물리 분석 매크로(`2.5 Vpp`, $50\ \Omega$ 전하·전압 교정), 및 PySide6 GUI 파서까지의 4단계 자동화 동적 테스트(Dynamic E2E Test Suite)를 수행하여 런타임 예외와 심볼 충돌을 검증·해결하였습니다.
+   - **Carbon** 모델을 통해 실측 `.dat` 하드웨어 바이너리 스트림 기반 `-w`/Fast 모드 일치성 E2E 검증, 4종 오프라인 CERN ROOT 물리 분석 매크로의 `99.6%` 분위수 자동 축 스케일링(`2.5 Vpp`, $50\ \Omega$ 전하·전압 교정), `PySide6` GUI 헤드리스 단위 검증, 및 후속 분석 저장소 [`opercjy/CFD_based_PSD`](https://github.com/opercjy/CFD_based_PSD)와의 100% 하위 호환성 테스트를 수행하여 런타임 예외와 심볼·데이터 불일치를 검증·해결하였습니다.
 3. **연구자 최종 검수 및 책임 (Author Oversight & Responsibility)**:
    - AI가 제안하거나 리팩터링한 모든 C++/Python 코드와 빌드 설정은 연구자가 실제 서버 및 검출기 데이터 환경에서 직접 실행·검수하였으며, 최종 소프트웨어 및 물리 분석 결과에 대한 모든 학술적·기술적 책임은 전적으로 연구자에게 있습니다.
 
@@ -555,11 +555,11 @@ printf("Ch0 THR = %d ADC, DLY = %d ns, HW PED = %d ADC\n", bd->GetTHR(0), bd->Ge
 | 구분 (Role) | 성명 / 모델명 (Name / Model) | 소속 및 상세 역할 (Affiliation & Contributions) | 연락처 및 저장소 (Contact & Links) |
 | :--- | :--- | :--- | :--- |
 | **연구 및 개발 총괄 저자**<br>*(Lead Author & Principal Developer)* | **최지영 (Ji Young Choi)** | **전남대학교 물리학과 정밀중성미자연구센터 (CPNR)**<br>*(Center for Precision Neutrino Research, Department of Physics, Chonnam National University, Gwangju 61186, Republic of Korea)*<br>• NKFADC500-4 C++17 DAQ 아키텍처 설계, 검출기 프런트엔드 테스트벤치 구축, 오프라인 물리 분석(SPE / Compton Edge / PSD) 및 전체 시스템 통합·검수 총괄 | • Email: [`opercjy@gmail.com`](mailto:opercjy@gmail.com)<br>• GitHub: [`@opercjy`](https://github.com/opercjy)<br>• Repo: [`NKFADC500_mini_CLI`](https://github.com/opercjy/NKFADC500_mini_CLI) |
-| **인공지능 정적·동적 검증 및 엔지니어링 보조**<br>*(AI Static/Dynamic Analysis & Engineering Assistant)* | **Argon (`Argon`)** | **Google Antigravity (`agy`) Agentic Coding Environment**<br>• C++17 / Notice SDK 정적·동적 코드 감사(Post-Stop Tail Drain, 64-bit 타이밍 롤오버, Rule-of-5), `RunInfo`/`FadcBD` 객체 직렬화, 8-Ch CAEN HV 추상화 계층(HAL) 구현 및 기술 문서화(Okabe–Ito UI/UX) 보조 | • Environment: `Google Antigravity (agy CLI)`<br>• Model Credit: **`Argon`** (Static & Dynamic E2E Verification Co-Pilot) |
+| **인공지능 정적·동적 검증 및 엔지니어링 보조**<br>*(AI Static/Dynamic Analysis & Engineering Assistant)* | **Carbon (`Carbon`)** | **Google Antigravity (`agy`) Agentic Coding Environment**<br>• C++17 / Notice SDK 정적·동적 코드 감사(Post-Stop Tail Drain, 24-bit TCB 롤오버 언래핑, 8-Lane SDRAM 아이 정렬, Rule-of-5), `50% Digital CFD / Unbiased PSD / 12-bit Clipping DSP` 및 `RunInfo`/`FadcBD` 객체 직렬화, 8-Ch CAEN HV 추상화 계층(HAL) 검증 및 기술 문서화(Okabe–Ito UI/UX) 보조 | • Environment: `Google Antigravity (agy CLI)`<br>• Model Credit: **`Carbon`** (Static & Dynamic E2E Verification Co-Pilot) |
 
 ---
 
 <div align="center">
-  <sub><b>NKFADC500_mini_CLI</b> — Authored & Maintained by <b>Ji Young Choi (최지영, CPNR, Chonnam National University)</b> · Assisted in Static/Dynamic Verification by <b>Argon</b></sub>
+  <sub><b>NKFADC500_mini_CLI</b> — Authored & Maintained by <b>Ji Young Choi (최지영, CPNR, Chonnam National University)</b> · Assisted in Static/Dynamic Verification by <b>Carbon</b></sub>
 </div>
 
