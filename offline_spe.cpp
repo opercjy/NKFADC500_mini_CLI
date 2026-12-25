@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <iostream>
+#include <string>
 #include "Math/MinimizerOptions.h"
 #include "TCanvas.h"
 #include "TF1.h"
@@ -13,6 +14,25 @@
 #include "TTree.h"
 
 namespace {
+void LoadFadcObjectsSpeLibrary() {
+    const char* candidates[] = {
+        "lib/libFADC500Objects.so",
+        "../lib/libFADC500Objects.so"
+    };
+    for (const char* path : candidates) {
+        if (!gSystem->AccessPathName(path)) {
+            gSystem->Load(path);
+            return;
+        }
+    }
+    if (const char* rootEnv = gSystem->Getenv("NKFADC500_ROOT")) {
+        const TString envLib = Form("%s/lib/libFADC500Objects.so", rootEnv);
+        if (!gSystem->AccessPathName(envLib.Data())) {
+            gSystem->Load(envLib.Data());
+        }
+    }
+}
+
 TString ResolveSpeBranch(TTree* tree, int ch) {
     TString qtotName = Form("Qtotal_Ch%d", ch);
     if (tree->GetBranch(qtotName)) return qtotName;
@@ -36,16 +56,17 @@ Double_t MultiGaussianFit(Double_t* x, Double_t* par) {
 
 // NOTICE NKFADC500 Mini nominal input: 2.5 Vpp into 50 Ohm at 500 MS/s (2.0 ns/sample)
 // -> 1 ADC*sample = (2.5 V / 4096) * (2.0 ns / 50 Ohm) = 0.0244140625 pC
-void offline_spe(const char* filename = "data/run_101_prod.root", int targetCh = 0, double vpp = 2.5) {
+void offline_spe(const char* filename = "data/run_101_prod.root",
+                 int targetCh = 0,
+                 double vpp = 2.5,
+                 const char* savePng = "") {
     if (targetCh < 0 || targetCh > 3) {
         std::cerr << "\033[1;31m[ERROR]\033[0m targetCh must be in [0, 3]." << std::endl;
         return;
     }
 
     gStyle->SetOptFit(1111);
-    if (!gSystem->AccessPathName("lib/libFADC500Objects.so")) {
-        gSystem->Load("lib/libFADC500Objects.so");
-    }
+    LoadFadcObjectsSpeLibrary();
 
     TFile* f = TFile::Open(filename, "READ");
     if (!f || f->IsZombie()) {
@@ -106,13 +127,14 @@ void offline_spe(const char* filename = "data/run_101_prod.root", int targetCh =
     pt->SetTextAlign(12);
     pt->Draw();
 
-    // 2. Zoomed SPE Fit Region
+    // 2. Zoomed SPE Fit Region (allows signed zero-centered pedestal down to -2.0 pC)
     c1->cd(2);
     gPad->SetLogy();
     gPad->SetGrid();
+    const double fit_min_pc = -2.0;
     const double fit_max_pc = 18.0;
 
-    tree->Draw(Form("%s * %.10f>>hSPE(90, 0.0, %f)", brChg.Data(), adc_to_pc, fit_max_pc), "", "HIST");
+    tree->Draw(Form("%s * %.10f>>hSPE(100, %f, %f)", brChg.Data(), adc_to_pc, fit_min_pc, fit_max_pc), "", "HIST");
     TH1F* hSPE = dynamic_cast<TH1F*>(gDirectory->Get("hSPE"));
     if (!hSPE) return;
     hSPE->SetTitle(Form("Low Charge Region (Pedestal + 1PE + 2PE Fit) - Ch %d;Charge (pC);Counts", targetCh));
@@ -125,25 +147,27 @@ void offline_spe(const char* filename = "data/run_101_prod.root", int targetCh =
 
     const double ped_peak = std::max(1.0, hSPE->GetMaximum());
     const double ped_pos = hSPE->GetBinCenter(hSPE->GetMaximumBin());
+    const double fit_lo = std::max(fit_min_pc, ped_pos - 1.5);
+    const double fit_hi = std::min(fit_max_pc - 1.0, ped_pos + 12.0);
 
-    TF1* fitFunc = new TF1("fitFunc", MultiGaussianFit, 1.2, 12.0, 7);
+    TF1* fitFunc = new TF1("fitFunc", MultiGaussianFit, fit_lo, fit_hi, 7);
     fitFunc->SetNpx(500);
     fitFunc->SetParNames("Ped_Norm", "Ped_Mean", "Ped_Sigma", "1PE_Norm", "1PE_Mean", "1PE_Sigma", "2PE_Norm");
     fitFunc->SetLineColor(kMagenta + 1);
     fitFunc->SetLineWidth(3);
 
     fitFunc->SetParameters(ped_peak, ped_pos, 0.30, ped_peak * 0.15, ped_pos + 1.4, 0.55, ped_peak * 0.05);
-    fitFunc->SetParLimits(1, ped_pos - 0.5, ped_pos + 0.5);
-    fitFunc->SetParLimits(2, 0.10, 1.2);
-    fitFunc->SetParLimits(4, ped_pos + 0.6, ped_pos + 3.5);
-    fitFunc->SetParLimits(5, 0.20, 2.0);
-    fitFunc->SetParLimits(6, 0.5, ped_peak * 0.5);
+    fitFunc->SetParLimits(1, ped_pos - 0.6, ped_pos + 0.6);
+    fitFunc->SetParLimits(2, 0.05, 1.5);
+    fitFunc->SetParLimits(4, ped_pos + 0.35, std::min(fit_max_pc * 0.85, ped_pos + 4.5));
+    fitFunc->SetParLimits(5, 0.15, 2.5);
+    fitFunc->SetParLimits(6, 0.0, ped_peak * 0.8);
 
     std::cout << "\n[MINUIT2] Executing Pedestal + Multi-PE Fit..." << std::endl;
     hSPE->Fit("fitFunc", "QR+");
     fitFunc->Draw("SAME");
 
-    TF1* fPed = new TF1("fPed", "gaus", 0.0, fit_max_pc);
+    TF1* fPed = new TF1("fPed", "gaus", fit_min_pc, fit_max_pc);
     fPed->SetNpx(500);
     fPed->SetParameters(fitFunc->GetParameter(0), fitFunc->GetParameter(1), fitFunc->GetParameter(2));
     fPed->SetLineColor(kBlack);
@@ -151,7 +175,7 @@ void offline_spe(const char* filename = "data/run_101_prod.root", int targetCh =
     fPed->SetLineStyle(2);
     fPed->Draw("SAME");
 
-    TF1* f1pe = new TF1("f1pe", "gaus", 0.0, fit_max_pc);
+    TF1* f1pe = new TF1("f1pe", "gaus", fit_min_pc, fit_max_pc);
     f1pe->SetNpx(500);
     f1pe->SetParameters(fitFunc->GetParameter(3), fitFunc->GetParameter(4), fitFunc->GetParameter(5));
     f1pe->SetLineColor(kRed + 1);
@@ -159,7 +183,7 @@ void offline_spe(const char* filename = "data/run_101_prod.root", int targetCh =
     f1pe->SetLineStyle(2);
     f1pe->Draw("SAME");
 
-    TF1* f2pe = new TF1("f2pe", "gaus", 0.0, fit_max_pc);
+    TF1* f2pe = new TF1("f2pe", "gaus", fit_min_pc, fit_max_pc);
     f2pe->SetNpx(500);
     f2pe->SetParameters(fitFunc->GetParameter(6),
                         fitFunc->GetParameter(1) + 2.0 * (fitFunc->GetParameter(4) - fitFunc->GetParameter(1)),
@@ -196,4 +220,7 @@ void offline_spe(const char* filename = "data/run_101_prod.root", int targetCh =
 
     c1->Modified();
     c1->Update();
+    if (savePng && std::string(savePng).size() > 0) {
+        c1->SaveAs(savePng);
+    }
 }

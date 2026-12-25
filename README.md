@@ -423,17 +423,18 @@ which frontend_nkfadc500      # .../NKFADC500_mini_CLI/bin/frontend_nkfadc500 �
 | `PROD` 트리 브랜치 | ROOT 타입 | 수식 및 물리적 정의 (Mathematical Definition & Unit) |
 | :--- | :---: | :--- |
 | `EventID` / `TriggerNumber` | `UInt_t` | 순차 이벤트 인덱스 / FPGA 하드웨어 트리거 번호 |
-| `TriggerTime` / `LocalTriggerTime` | `ULong64_t` | 64-bit TCB 시각 / 48-bit 보드 로컬 시각 $t_{\text{trig}} = 8\,N_{\text{fine}} + 1000\,N_{\text{coarse}}$ [$\text{ns}$] |
+| `TriggerTime` / `TcbTriggerTime` / `LocalTriggerTime` | `ULong64_t` | 선택된 주 트리거 시각 / 24-bit 롤오버 언래핑 TCB 시각 / 48-bit 보드 로컬 시각 $t_{\text{trig}} = 8\,N_{\text{fine}} + 1000\,N_{\text{coarse}}$ [$\text{ns}$] |
 | `TriggerPattern` / `TriggerType` | `UInt_t` | 4채널 트리거 발생 비트마스크 (`Bit 0..3`) 및 트리거 유형 |
 | `ModuleID` / `RunNumber` | `UInt_t` / `Int_t` | 보드 MID 및 런 번호 |
 | `RecordLength` / `SamplingNs` | `Int_t` / `Double_t` | 이벤트당 샘플 수 $N_s$ 및 샘플링 간격 $\Delta t_{\text{samp}}$ [$\text{ns}$] |
 | `HwPedestal_Ch{i}` | `Int_t` | 패킷 헤더에 기록된 FPGA 하드웨어 페데스탈 [$\text{ADC}$] |
 | `Baseline_Ch{i}` / `BaselineRMS_Ch{i}` | `Double_t` | 프리트리거 구간 평균 베이스라인 $\hat{B}_i$ 및 잡음 $\sigma_{\text{base},i}$ [$\text{ADC}$] |
 | `Amplitude_Ch{i}` | `Double_t` | 피크 진폭 $A_i = \max_k w_{i,k}$ [$\text{ADC}$] ($\times 0.61035 \to \text{mV}$) |
-| `PeakTime_Ch{i}` | `Double_t` | 피크 도달 시각 $t_{\text{peak},i} = k_{\max,i}\cdot\Delta t_{\text{samp}}$ [$\text{ns}$] |
-| `Charge_Ch{i}` | `Double_t` | 전체 창 정류 적분 $Q_i = \sum_{k=0}^{N_s-1}\max(0, w_{i,k})$ [$\text{ADC}\cdot\text{sample}$] |
-| `Qtotal_Ch{i}` / `Qtail_Ch{i}` | `Double_t` | 피크 기준 국소 창($[-10, +120]\text{ ns}$) 및 지연 꼬리 창($[+16, +120]\text{ ns}$) 적분 |
-| `PsdRatio_Ch{i}` | `Double_t` | 전하 비교 파형 구별비 $\text{PSD}_i = Q_{\text{tail},i} / Q_{\text{total},i} \in [0, 1]$ |
+| `PeakTime_Ch{i}` / `CfdTime_Ch{i}` | `Double_t` | 피크 도달 시각 $t_{\text{peak},i}$ 및 서브샘플 50% 디지털 CFD 시각 $t_{\text{CFD},i}$ [$\text{ns}$] |
+| `Charge_Ch{i}` | `Double_t` | 레거시 호환 전체 창 정류 적분 $Q_i = \sum_{k=0}^{N_s-1}\max(0, w_{i,k})$ [$\text{ADC}\cdot\text{sample}$] |
+| `Qtotal_Ch{i}` / `Qtail_Ch{i}` / `PsdRatio_Ch{i}` | `Double_t` | CFD 기준 부호 보존 서브샘플 선형 적분 ($[-10, +120]\text{ ns}$, $[+16, +120]\text{ ns}$) 및 비율 $Q_{\text{tail},i} / Q_{\text{total},i}$ |
+| `QtotalLong_Ch{i}` / `QtailLong_Ch{i}` / `PsdRatioLong_Ch{i}` | `Double_t` | 확장 지연 게이트 부호 보존 서브샘플 적분 ($[-14, +220]\text{ ns}$, $[+24, +220]\text{ ns}$) 및 확장 PSD 비율 |
+| `NSatSamples_Ch{i}` / `IsClipped_Ch{i}` | `Int_t` / `Bool_t` | 12-bit ADC 레일 포화 샘플 수(`0` or `4095`) 및 파형 클리핑 플래그 |
 | `wTime_Ch{i}` / `wDrop_Ch{i}` (`-w`) | `vector<double>` | 시간 축 배열 [$\text{ns}$] 및 베이스라인 차감 파형 배열 $w_{i,k}$ [$\text{ADC}$] |
 
 ```cpp
@@ -456,7 +457,9 @@ printf("Ch0 THR = %d ADC, DLY = %d ns, HW PED = %d ADC\n", bd->GetTHR(0), bd->Ge
    - 검출기 에너지 분해능 가우시안($\sigma_{\text{CE}}$)과 합성곱된 연속체 끝단을 상보 오차함수($\text{erfc}$) 모델로 피팅하여 컴프턴 엣지 전하 $Q_{\text{CE}}$ [$\text{pC}$]와 상대 분해능 $\sigma_{\text{CE}} / Q_{\text{CE}}$를 추출합니다:
      $$f_{\text{CE}}(Q) = A\,\text{erfc}\!\left(\frac{Q - Q_{\text{CE}}}{\sqrt{2}\,\sigma_{\text{CE}}}\right) + B$$
 3. **종합 진단 및 $\Delta t$ 애프터펄스 필터링 ([`offline_anal_500.cpp`](./offline_anal_500.cpp), [`offline_anal_edu.cpp`](./offline_anal_edu.cpp))**:
-   - 2D 파형 잔상(Persistence), 진폭/전하 분포, 2D PSD(`PsdRatio` vs `Charge`) 산점도, 및 사건 간 시간차 $\Delta t_k = t_{\text{trig},k} - t_{\text{trig},k-1}$ 컷을 통한 이온 피드백 애프터펄스 제거를 수행합니다.
+   - 2D 파형 잔상(Persistence), 자동 스케일 진폭/전하 분포, 비포화(`!IsClipped_Ch*`) 2D PSD(`PsdRatioLong` vs `QtotalLong`) 산점도, 및 사건 간 시간차 $\Delta t_k = t_{\text{trig},k} - t_{\text{trig},k-1}$ 컷을 통한 이온 피드백 애프터펄스 제거를 수행합니다.
+4. **심화 CFD 파형 구별(PSD) 및 Geant4 동반 분석 저장소 ([`CFD_based_PSD`](https://github.com/opercjy/CFD_based_PSD))**:
+   - `-w` 옵션으로 직렬화된 `<run>_prod.root` (`TTree "PROD"`)는 독립 오픈소스 후속 분석 저장소인 [`opercjy/CFD_based_PSD`](https://github.com/opercjy/CFD_based_PSD) (C++ CERN ROOT 및 Python `uproot`+`awkward` 벡터화 CFD-PSD 엔진, 다중 게이트 FOM 최적화, 12-bit 역포화 템플릿 복원)와 $100\%$ 하위 호환됩니다.
 
 ---
 

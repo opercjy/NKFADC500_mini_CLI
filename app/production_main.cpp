@@ -183,7 +183,12 @@ int main(int argc, char** argv) {
         } else if ((arg == "-o" || arg == "--output") && i + 1 < argc) {
             outputFile = argv[++i];
         } else if ((arg == "-r" || arg == "--run") && i + 1 < argc) {
-            explicitRunNumber = std::atoi(argv[++i]);
+            try {
+                explicitRunNumber = std::stoi(argv[++i]);
+            } catch (...) {
+                ELog::Print(ELog::FATAL, Form("Invalid integer for -r/--run: %s", argv[i]));
+                return 1;
+            }
         } else if (arg == "--dir" && i + 1 < argc) {
             dataDir = argv[++i];
         } else if (arg == "-p" && i + 1 < argc) {
@@ -333,6 +338,7 @@ int main(int argc, char** argv) {
 
         unsigned int eventID = 0;
         ULong64_t triggerTime = 0;
+        ULong64_t tcbTriggerTime = 0;
         ULong64_t localTriggerTime = 0;
         unsigned int localTriggerNumber = 0;
         unsigned int triggerPattern = 0;
@@ -348,14 +354,21 @@ int main(int argc, char** argv) {
         double amplitude[4] = {};
         double charge[4] = {};
         double peakTime[4] = {};
+        double cfdTime[4] = {};
         double qTotal[4] = {};
         double qTail[4] = {};
         double psdRatio[4] = {};
+        double qTotalLong[4] = {};
+        double qTailLong[4] = {};
+        double psdRatioLong[4] = {};
+        int nSatSamples[4] = {};
+        bool isClipped[4] = {};
         int hwPedestal[4] = {};
         std::vector<double> wTime[4], wDrop[4];
 
         tree->Branch("EventID", &eventID, "EventID/i");
         tree->Branch("TriggerTime", &triggerTime, "TriggerTime/l");
+        tree->Branch("TcbTriggerTime", &tcbTriggerTime, "TcbTriggerTime/l");
         tree->Branch("LocalTriggerTime", &localTriggerTime, "LocalTriggerTime/l");
         tree->Branch("TriggerNumber", &localTriggerNumber, "TriggerNumber/i");
         tree->Branch("TriggerPattern", &triggerPattern, "TriggerPattern/i");
@@ -372,9 +385,15 @@ int main(int argc, char** argv) {
             tree->Branch(Form("Amplitude_Ch%d", i), &amplitude[i], Form("Amplitude_Ch%d/D", i));
             tree->Branch(Form("Charge_Ch%d", i), &charge[i], Form("Charge_Ch%d/D", i));
             tree->Branch(Form("PeakTime_Ch%d", i), &peakTime[i], Form("PeakTime_Ch%d/D", i));
+            tree->Branch(Form("CfdTime_Ch%d", i), &cfdTime[i], Form("CfdTime_Ch%d/D", i));
             tree->Branch(Form("Qtotal_Ch%d", i), &qTotal[i], Form("Qtotal_Ch%d/D", i));
             tree->Branch(Form("Qtail_Ch%d", i), &qTail[i], Form("Qtail_Ch%d/D", i));
             tree->Branch(Form("PsdRatio_Ch%d", i), &psdRatio[i], Form("PsdRatio_Ch%d/D", i));
+            tree->Branch(Form("QtotalLong_Ch%d", i), &qTotalLong[i], Form("QtotalLong_Ch%d/D", i));
+            tree->Branch(Form("QtailLong_Ch%d", i), &qTailLong[i], Form("QtailLong_Ch%d/D", i));
+            tree->Branch(Form("PsdRatioLong_Ch%d", i), &psdRatioLong[i], Form("PsdRatioLong_Ch%d/D", i));
+            tree->Branch(Form("NSatSamples_Ch%d", i), &nSatSamples[i], Form("NSatSamples_Ch%d/I", i));
+            tree->Branch(Form("IsClipped_Ch%d", i), &isClipped[i], Form("IsClipped_Ch%d/O", i));
             tree->Branch(Form("HwPedestal_Ch%d", i), &hwPedestal[i], Form("HwPedestal_Ch%d/I", i));
 
             if (saveWaveform) {
@@ -389,13 +408,13 @@ int main(int argc, char** argv) {
         std::vector<unsigned char> payload;
         payload.reserve(16384);
         std::array<std::vector<uint16_t>, 4> rawWave;
-        for (int ch = 0; ch < 4; ++ch) rawWave[ch].reserve(2048);
+        std::array<std::vector<double>, 4> waveDropBuf;
+        for (int ch = 0; ch < 4; ++ch) {
+            rawWave[ch].reserve(2048);
+            waveDropBuf[ch].reserve(2048);
+        }
         int cachedTimeLen = -1;
-
-        // PSD integration offsets around peak index ([-10 ns, +120 ns] total; [+16 ns, +120 ns] tail)
-        const int psdPrePts       = std::max(1, static_cast<int>(std::llround(10.0 / dt_ns)));
-        const int psdTailStartPts = std::max(1, static_cast<int>(std::llround(16.0 / dt_ns)));
-        const int psdEndPts       = std::max(psdTailStartPts + 1, static_cast<int>(std::llround(120.0 / dt_ns)));
+        NoticeFadc500Spec::TcbTimestampUnwrapper tcbUnwrapper;
 
         size_t currentBytes = 0;
         uint32_t lockedDataLength = 0;
@@ -422,8 +441,9 @@ int main(int argc, char** argv) {
                 lockedDataLength = hdr.data_length;
             }
 
-            triggerTime = static_cast<ULong64_t>(hdr.best_trig_time_ns);
+            tcbTriggerTime = static_cast<ULong64_t>(tcbUnwrapper.UnwrapNs(hdr.tcb_coarse_us, hdr.tcb_fine_ns));
             localTriggerTime = static_cast<ULong64_t>(hdr.local_trig_time_ns);
+            triggerTime = (hdr.local_trig_time_ns > 0ULL) ? localTriggerTime : tcbTriggerTime;
             localTriggerNumber = (hdr.local_trig_num > 0U) ? hdr.local_trig_num : hdr.tcb_trig_num;
             triggerPattern = hdr.trigger_pattern;
             triggerType = hdr.trigger_type;
@@ -442,9 +462,15 @@ int main(int argc, char** argv) {
                     amplitude[ch] = 0.0;
                     charge[ch] = 0.0;
                     peakTime[ch] = 0.0;
+                    cfdTime[ch] = 0.0;
                     qTotal[ch] = 0.0;
                     qTail[ch] = 0.0;
                     psdRatio[ch] = 0.0;
+                    qTotalLong[ch] = 0.0;
+                    qTailLong[ch] = 0.0;
+                    psdRatioLong[ch] = 0.0;
+                    nSatSamples[ch] = 0;
+                    isClipped[ch] = false;
                     if (saveWaveform) {
                         wTime[ch].clear();
                         wDrop[ch].clear();
@@ -461,6 +487,7 @@ int main(int argc, char** argv) {
 
             for (int ch = 0; ch < 4; ++ch) {
                 rawWave[ch].resize(recordLength);
+                waveDropBuf[ch].resize(recordLength);
                 if (saveWaveform) {
                     wDrop[ch].resize(recordLength);
                 }
@@ -508,11 +535,17 @@ int main(int argc, char** argv) {
                 double maxAmp = -9999.0;
                 double sumCharge = 0.0;
                 int maxIdx = 0;
+                int satCnt = 0;
 
                 for (int pt = 0; pt < recordLength; ++pt) {
+                    const uint16_t rawVal = wf[pt];
+                    if ((pol == 0 && rawVal == 0U) || (pol != 0 && rawVal >= 4095U)) {
+                        ++satCnt;
+                    }
                     const double drop = (pol == 0)
-                        ? (bsl - static_cast<double>(wf[pt]))
-                        : (static_cast<double>(wf[pt]) - bsl);
+                        ? (bsl - static_cast<double>(rawVal))
+                        : (static_cast<double>(rawVal) - bsl);
+                    waveDropBuf[ch][pt] = drop;
                     if (drop > 0.0) sumCharge += drop;
                     if (drop > maxAmp) {
                         maxAmp = drop;
@@ -526,25 +559,28 @@ int main(int argc, char** argv) {
                 amplitude[ch] = maxAmp;
                 charge[ch] = sumCharge;
                 peakTime[ch] = static_cast<double>(maxIdx) * dt_ns;
+                nSatSamples[ch] = satCnt;
+                isClipped[ch] = (satCnt > 0);
 
-                // Charge-comparison PSD around peakTime: Qtotal in [-10, +120] ns, Qtail in [+16, +120] ns
-                const int iStart = std::max(0, maxIdx - psdPrePts);
-                const int iTail  = std::min(recordLength, maxIdx + psdTailStartPts);
-                const int iEnd   = std::min(recordLength, maxIdx + psdEndPts + 1);
-                double qt = 0.0;
-                double qtl = 0.0;
-                for (int pt = iStart; pt < iEnd; ++pt) {
-                    const double drop = (pol == 0)
-                        ? (bsl - static_cast<double>(wf[pt]))
-                        : (static_cast<double>(wf[pt]) - bsl);
-                    if (drop > 0.0) {
-                        qt += drop;
-                        if (pt >= iTail) qtl += drop;
-                    }
-                }
-                qTotal[ch] = qt;
-                qTail[ch] = qtl;
-                psdRatio[ch] = (qt > 0.0) ? (qtl / qt) : 0.0;
+                // Sub-sample 50% Digital CFD timing and unbiased signed CFD-aligned PSD integrals (ADC*sample)
+                double cfdNs = peakTime[ch];
+                const bool cfdOk = NoticeFadc500Spec::ComputeDigitalCfd50Ns(
+                    waveDropBuf[ch], maxIdx, maxAmp, dt_ns, cfdNs);
+                cfdTime[ch] = cfdNs;
+
+                const double tRef = cfdOk ? (cfdNs + 1.9 * dt_ns) : peakTime[ch];
+                qTotal[ch] = NoticeFadc500Spec::IntegrateSubsampleAdcSamples(
+                    waveDropBuf[ch], dt_ns, tRef - 10.0, tRef + 120.0);
+                qTail[ch] = NoticeFadc500Spec::IntegrateSubsampleAdcSamples(
+                    waveDropBuf[ch], dt_ns, tRef + 16.0, tRef + 120.0);
+                psdRatio[ch] = (qTotal[ch] > 5.0) ? std::clamp(qTail[ch] / qTotal[ch], -0.5, 1.5) : 0.0;
+
+                // Extended gate (G3: [-14, +220] ns total, [+24, +220] ns tail) tuned for slow-component LAB-LS
+                qTotalLong[ch] = NoticeFadc500Spec::IntegrateSubsampleAdcSamples(
+                    waveDropBuf[ch], dt_ns, tRef - 14.0, tRef + 220.0);
+                qTailLong[ch] = NoticeFadc500Spec::IntegrateSubsampleAdcSamples(
+                    waveDropBuf[ch], dt_ns, tRef + 24.0, tRef + 220.0);
+                psdRatioLong[ch] = (qTotalLong[ch] > 5.0) ? std::clamp(qTailLong[ch] / qTotalLong[ch], -0.5, 1.5) : 0.0;
             }
 
             tree->Fill();
@@ -620,8 +656,12 @@ int main(int argc, char** argv) {
     unsigned char header[128];
     std::vector<unsigned char> payload;
     std::array<std::vector<uint16_t>, 4> rawWave;
+    std::vector<double> dispDrop;
     unsigned int eventID = 0;
     unsigned int targetEventID = 0;
+    size_t dispBytes = 0;
+    uint32_t dispLockedLen = 0;
+    NoticeFadc500Spec::TcbTimestampUnwrapper dispTcbUnwrapper;
 
     std::cout << "\n\033[1;35m========================================================\033[0m\n";
     std::cout << "\033[1;32m   [ Interactive Display Mode Activated ]\033[0m\n";
@@ -632,24 +672,35 @@ int main(int argc, char** argv) {
     std::cout << "\033[1;35m========================================================\033[0m\n\n";
 
     while (std::fread(header, 1, 128, fp) == 128) {
-        const auto hdr = NoticeFadc500Spec::DecodeHeader128(header);
+        dispBytes += 128;
+        auto hdr = NoticeFadc500Spec::DecodeHeader128(header);
         if (!hdr.valid_geometry || !hdr.valid_channel_tags) {
-            ELog::Print(ELog::WARNING, "Corrupted header detected. Aborting.");
-            break;
+            if (TryResyncToNextHeader(fp, totalBytes, dispLockedLen, header, dispBytes)) {
+                hdr = NoticeFadc500Spec::DecodeHeader128(header);
+            } else {
+                ELog::Print(ELog::WARNING, "Corrupted header detected with no valid resync header. Aborting.");
+                break;
+            }
         }
+        if (dispLockedLen == 0U) {
+            dispLockedLen = hdr.data_length;
+        }
+        const uint64_t dispTcbNs = dispTcbUnwrapper.UnwrapNs(hdr.tcb_coarse_us, hdr.tcb_fine_ns);
+        const uint64_t dispTrigNs = (hdr.local_trig_time_ns > 0ULL) ? hdr.local_trig_time_ns : dispTcbNs;
 
         const int recordLength = static_cast<int>((hdr.data_length - 32U) / 2U);
         const long payload_bytes = static_cast<long>(recordLength) * 8L;
 
         if (eventID < targetEventID) {
             if (payload_bytes > 0 && std::fseek(fp, payload_bytes, SEEK_CUR) != 0) break;
+            dispBytes += static_cast<size_t>(payload_bytes);
             eventID++;
             continue;
         }
 
         if (recordLength == 0) {
             std::cout << "\n\033[1;36m=== Event " << eventID << " (Zero-Suppressed Header Only, TrigTime: "
-                      << hdr.best_trig_time_ns << " ns) ===\033[0m\n";
+                      << dispTrigNs << " ns) ===\033[0m\n";
             eventID++;
             targetEventID = eventID;
             continue;
@@ -657,8 +708,10 @@ int main(int argc, char** argv) {
 
         payload.resize(static_cast<size_t>(payload_bytes));
         if (std::fread(payload.data(), 1, static_cast<size_t>(payload_bytes), fp) != static_cast<size_t>(payload_bytes)) break;
+        dispBytes += static_cast<size_t>(payload_bytes);
 
         for (int ch = 0; ch < 4; ++ch) rawWave[ch].resize(recordLength);
+        dispDrop.resize(recordLength);
         for (int j = 0; j < recordLength; j++) {
             const size_t offset = static_cast<size_t>(j) * 8ULL;
             rawWave[0][j] = static_cast<uint16_t>((payload[offset + 0] | (payload[offset + 4] << 8)) & 0x0FFFU);
@@ -667,7 +720,7 @@ int main(int argc, char** argv) {
             rawWave[3][j] = static_cast<uint16_t>((payload[offset + 3] | (payload[offset + 7] << 8)) & 0x0FFFU);
         }
 
-        std::cout << "\n\033[1;36m=== Event " << eventID << " (TrigTime: " << hdr.best_trig_time_ns << " ns) ===\033[0m\n";
+        std::cout << "\n\033[1;36m=== Event " << eventID << " (TrigTime: " << dispTrigNs << " ns) ===\033[0m\n";
 
         for (int i = 0; i < 4; i++) {
             const int nPed = NoticeFadc500Spec::ComputeBaselineSamples(
@@ -684,18 +737,24 @@ int main(int argc, char** argv) {
             const double baseline = (nPed > 0) ? (pedSum / static_cast<double>(nPed)) : 0.0;
 
             gFill[i]->Set(0);
-            gFill[i]->SetPoint(0, 0.0, 0.0);
+            gFill[i]->SetPoint(0, 0.5 * dt_ns, 0.0);
 
             double maxAmp = -9999.0;
             double qSum = 0.0;
             int maxIdx = 0;
+            int nSat = 0;
 
             for (int j = 0; j < recordLength; j++) {
+                const uint16_t rawVal = rawWave[i][j];
+                if ((pol == 0 && rawVal == 0U) || (pol != 0 && rawVal >= 4095U)) {
+                    ++nSat;
+                }
                 const double sig = (pol == 0)
-                    ? (baseline - static_cast<double>(rawWave[i][j]))
-                    : (static_cast<double>(rawWave[i][j]) - baseline);
+                    ? (baseline - static_cast<double>(rawVal))
+                    : (static_cast<double>(rawVal) - baseline);
+                dispDrop[j] = sig;
                 hWave[i]->SetBinContent(j + 1, sig);
-                gFill[i]->SetPoint(j + 1, j * dt_ns, sig);
+                gFill[i]->SetPoint(j + 1, (static_cast<double>(j) + 0.5) * dt_ns, sig);
 
                 if (sig > 0.0) qSum += sig;
                 if (sig > maxAmp) {
@@ -703,24 +762,27 @@ int main(int argc, char** argv) {
                     maxIdx = j;
                 }
             }
-            gFill[i]->SetPoint(recordLength + 1, (recordLength - 1) * dt_ns, 0.0);
+            gFill[i]->SetPoint(recordLength + 1, (static_cast<double>(recordLength) - 0.5) * dt_ns, 0.0);
 
-            const double peakTime = maxIdx * dt_ns;
+            double cfdNs = maxIdx * dt_ns;
+            NoticeFadc500Spec::ComputeDigitalCfd50Ns(dispDrop, maxIdx, maxAmp, dt_ns, cfdNs);
+            const char* clipTag = (nSat > 0) ? " [CLIPPED]" : "";
 
-            hWave[i]->SetTitle(Form("Event %u - Channel %d (Base: %.1f);Time (ns);Signal Amplitude (ADC)", eventID, i, baseline));
+            hWave[i]->SetTitle(Form("Event %u - Ch %d (Base: %.1f, CFD: %.1f ns%s);Time (ns);Signal Amplitude (ADC)",
+                                    eventID, i, baseline, cfdNs, clipTag));
             hWave[i]->GetYaxis()->SetRangeUser(-100, 4200);
 
             hWave[i]->Draw("HIST");
             gFill[i]->Draw("F SAME");
 
             delete lPed[i];
-            lPed[i] = new TLine(0.0, 0.0, (recordLength - 1) * dt_ns, 0.0);
+            lPed[i] = new TLine(0.0, 0.0, recordLength * dt_ns, 0.0);
             lPed[i]->SetLineColor(kRed);
             lPed[i]->SetLineStyle(2);
             lPed[i]->Draw();
 
-            std::printf(" \033[1;33m[Ch %d]\033[0m Bsl: %6.1f | Amp: %6.1f | \033[1;32mTime: %6.1f ns\033[0m | Charge: %6.1f \n",
-                        i, baseline, maxAmp, peakTime, qSum);
+            std::printf(" \033[1;33m[Ch %d]\033[0m Bsl: %6.1f | Amp: %6.1f | \033[1;32mCFD: %6.1f ns\033[0m | Charge: %6.1f%s\n",
+                        i, baseline, maxAmp, cfdNs, qSum, clipTag);
         }
         c1->Modified();
         c1->Update();
@@ -746,6 +808,8 @@ int main(int argc, char** argv) {
             } else if (input == "p" || input == "P") {
                 if (eventID > 0) {
                     std::rewind(fp);
+                    dispBytes = 0;
+                    dispTcbUnwrapper.Reset();
                     targetEventID = eventID - 1;
                     eventID = 0;
                     requires_rewind = true;
@@ -754,6 +818,10 @@ int main(int argc, char** argv) {
                 std::cout << "\033[1;31mAlready at the first event.\033[0m\n";
             } else if (input == "q" || input == "Q") {
                 std::cout << "\n\033[1;33mUser requested exit.\033[0m\n";
+                for (int i = 0; i < 4; ++i) {
+                    delete lPed[i];
+                    lPed[i] = nullptr;
+                }
                 std::fclose(fp);
                 return 0;
             } else if (input == "j" || input == "J") {
@@ -766,6 +834,8 @@ int main(int argc, char** argv) {
                         std::cout << "\033[1;31mEvent number cannot be negative.\033[0m\n";
                     } else if (jump_idx <= static_cast<int>(eventID)) {
                         std::rewind(fp);
+                        dispBytes = 0;
+                        dispTcbUnwrapper.Reset();
                         eventID = 0;
                         targetEventID = static_cast<unsigned int>(jump_idx);
                         requires_rewind = true;

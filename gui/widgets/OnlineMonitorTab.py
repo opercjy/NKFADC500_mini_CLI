@@ -316,12 +316,69 @@ class OnlineMonitorTab(QWidget):
         for ch_id in range(4):
             self.hist_data[ch_id] = deque(self.hist_data[ch_id], maxlen=new_max)
 
+    def _peek_event_bytes(self, filepath: str) -> int:
+        if not filepath or not os.path.exists(filepath):
+            return 0
+        try:
+            with open(filepath, "rb") as f:
+                header = f.read(128)
+            if len(header) < 128:
+                return 0
+            data_length = header[0] | (header[4] << 8) | (header[8] << 16) | (header[12] << 24)
+            ch_tags = (header[64], header[65], header[66], header[67])
+            valid_geom = (32 <= data_length <= 1048576) and ((data_length - 32) % 2 == 0)
+            valid_tags = ch_tags in ((1, 2, 3, 4), (0, 0, 0, 0))
+            return data_length * 4 if (valid_geom and valid_tags) else 0
+        except Exception:
+            return 0
+
+    def _resync_to_header(self, f, file_size: int) -> bool:
+        start_pos = self.file_pos
+        avail = min(1048576, max(0, file_size - start_pos))
+        if avail <= 129:
+            return False
+        f.seek(start_pos)
+        buf = f.read(avail)
+        n = len(buf)
+        if n <= 129:
+            return False
+
+        for off in range(1, n - 127):
+            # Fast pre-filter before full length check
+            if buf[off + 64] != 1 or buf[off + 65] != 2 or buf[off + 66] != 3 or buf[off + 67] != 4:
+                continue
+            data_length = buf[off] | (buf[off + 4] << 8) | (buf[off + 8] << 16) | (buf[off + 12] << 24)
+            if not (32 <= data_length <= 1048576 and (data_length - 32) % 2 == 0):
+                continue
+            pkt_bytes = data_length * 4
+            next_file_pos = start_pos + off + pkt_bytes
+            if next_file_pos > file_size:
+                continue
+            if off + pkt_bytes + 128 <= n:
+                nx = off + pkt_bytes
+                nx_tags = (buf[nx + 64], buf[nx + 65], buf[nx + 66], buf[nx + 67])
+                nx_len = buf[nx] | (buf[nx + 4] << 8) | (buf[nx + 8] << 16) | (buf[nx + 12] << 24)
+                if nx_tags not in ((1, 2, 3, 4), (0, 0, 0, 0)) or not (32 <= nx_len <= 1048576 and (nx_len - 32) % 2 == 0):
+                    continue
+            self.file_pos = start_pos + off
+            f.seek(self.file_pos)
+            return True
+
+        # Advance past inspected bytes (keeping 127-byte overlap in case header spans boundary)
+        self.file_pos = max(start_pos, start_pos + n - 127)
+        return False
+
     @Slot()
     def toggle_mode(self):
         self.clear_plots()
         self._update_axis_labels()
         if self.current_file and os.path.exists(self.current_file):
-            self.file_pos = max(0, os.path.getsize(self.current_file) - 500 * 4096)
+            ev_bytes = self._peek_event_bytes(self.current_file)
+            if ev_bytes > 0:
+                total_evs = os.path.getsize(self.current_file) // ev_bytes
+                self.file_pos = max(0, (total_evs - 500) * ev_bytes)
+            else:
+                self.file_pos = 0
             self.read_binary_chunk()
 
     @Slot()
@@ -409,7 +466,12 @@ class OnlineMonitorTab(QWidget):
                 valid_geom = (32 <= data_length <= 1048576) and ((data_length - 32) % 2 == 0)
                 valid_tags = ch_tags in ((1, 2, 3, 4), (0, 0, 0, 0))
                 if not (valid_geom and valid_tags):
-                    return
+                    if not self._resync_to_header(f, file_size):
+                        return
+                    header = f.read(128)
+                    if len(header) < 128:
+                        return
+                    data_length = header[0] | (header[4] << 8) | (header[8] << 16) | (header[12] << 24)
 
                 record_length = (data_length - 32) // 2
                 event_bytes = 128 + record_length * 8
@@ -440,8 +502,13 @@ class OnlineMonitorTab(QWidget):
                 for ch_id in range(4):
                     self.latest_waveforms[ch_id] = waves[-1, :, ch_id]
 
-                n_ped = _compute_baseline_samples(float(np.min(self.delay_ns)), self.dt_ns, record_length)
-                baselines = np.mean(waves[:, :n_ped, :], axis=1, keepdims=True)
+                baselines = np.empty((n_ev, 1, 4), dtype=np.float64)
+                for ch_id in range(4):
+                    n_ped_ch = _compute_baseline_samples(float(self.delay_ns[ch_id]), self.dt_ns, record_length)
+                    if n_ped_ch > 0:
+                        baselines[:, 0, ch_id] = np.mean(waves[:, :n_ped_ch, ch_id], axis=1)
+                    else:
+                        baselines[:, 0, ch_id] = 0.0
                 pol_sign = np.where(self.polarity == 0, 1.0, -1.0).reshape(1, 1, 4)
                 signals = (baselines - waves) * pol_sign  # positive-going for both POL=0 and POL=1
 
@@ -451,7 +518,14 @@ class OnlineMonitorTab(QWidget):
                     metrics = np.max(signals, axis=1) * scale  # shape: (n_ev, 4)
                 else:
                     scale = self.Q_LSB_PC_PER_NS if use_phys else 1.0
-                    metrics = np.sum(np.maximum(signals, 0.0), axis=1) * self.dt_ns * scale
+                    pre_pts = max(1, int(round(10.0 / self.dt_ns)))
+                    post_pts = max(2, int(round(120.0 / self.dt_ns)))
+                    peak_idx = np.argmax(signals, axis=1)
+                    s_idx = np.arange(record_length, dtype=np.int32).reshape(1, record_length, 1)
+                    lo_idx = np.maximum(0, peak_idx - pre_pts).reshape(n_ev, 1, 4)
+                    hi_idx = np.minimum(record_length - 1, peak_idx + post_pts).reshape(n_ev, 1, 4)
+                    win_mask = (s_idx >= lo_idx) & (s_idx <= hi_idx)
+                    metrics = np.sum(np.where(win_mask, signals, 0.0), axis=1) * self.dt_ns * scale
 
                 for ch_id in range(4):
                     self.hist_data[ch_id].extend(metrics[:, ch_id].tolist())

@@ -84,7 +84,7 @@ class DatabaseManager:
 
     def get_latest_run_number(self) -> str:
         with sqlite3.connect(self.db_path) as conn:
-            row = conn.execute("SELECT run_number FROM frontend_runs ORDER BY start_time DESC LIMIT 1").fetchone()
+            row = conn.execute("SELECT MAX(run_number) FROM frontend_runs").fetchone()
         if row and row[0] is not None:
             return str(int(row[0] // 1000) + 1)
         return "101"

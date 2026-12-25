@@ -4,7 +4,9 @@
 #include <vector>
 #include "TCanvas.h"
 #include "TCut.h"
+#include "TDirectory.h"
 #include "TFile.h"
+#include "TH1.h"
 #include "TH1F.h"
 #include "TH2F.h"
 #include "TLegend.h"
@@ -16,6 +18,42 @@
 #include "TTree.h"
 
 namespace {
+void LoadFadcObjectsLibrary() {
+    const char* candidates[] = {
+        "lib/libFADC500Objects.so",
+        "../lib/libFADC500Objects.so"
+    };
+    for (const char* path : candidates) {
+        if (!gSystem->AccessPathName(path)) {
+            gSystem->Load(path);
+            return;
+        }
+    }
+    if (const char* rootEnv = gSystem->Getenv("NKFADC500_ROOT")) {
+        const TString envLib = Form("%s/lib/libFADC500Objects.so", rootEnv);
+        if (!gSystem->AccessPathName(envLib.Data())) {
+            gSystem->Load(envLib.Data());
+        }
+    }
+}
+
+double ComputeAutoAxisMax(TTree* tree, const char* expr, double quantile = 0.996,
+                          double minFallback = 150.0, double hardCap = 1.0e9) {
+    tree->Draw(Form("%s>>_hAutoScaleTmp(512)", expr), "", "goff");
+    TH1* hTmp = dynamic_cast<TH1*>(gDirectory->Get("_hAutoScaleTmp"));
+    double axisMax = minFallback;
+    if (hTmp && hTmp->GetEntries() > 0) {
+        Double_t qVal = 0.0;
+        Double_t prob = quantile;
+        hTmp->GetQuantiles(1, &qVal, &prob);
+        if (qVal > 0.0) {
+            axisMax = std::clamp(qVal * 1.22, minFallback, hardCap);
+        }
+    }
+    if (hTmp) delete hTmp;
+    return axisMax;
+}
+
 TString ResolveAnalBranch(TTree* tree, const char* base, int ch) {
     TString scalarName = Form("%s_Ch%d", base, ch);
     if (tree->GetBranch(scalarName)) return scalarName;
@@ -48,9 +86,7 @@ void offline_anal_500(const char* filename = "data/hv1700_ch0_thr40_prod.root",
 
     gStyle->SetOptStat(111111);
     gStyle->SetPalette(kBird);
-    if (!gSystem->AccessPathName("lib/libFADC500Objects.so")) {
-        gSystem->Load("lib/libFADC500Objects.so");
-    }
+    LoadFadcObjectsLibrary();
 
     const TString resolvedFile = ResolveDefaultProdFile(filename);
     TFile* f = TFile::Open(resolvedFile.Data(), "READ");
@@ -83,13 +119,19 @@ void offline_anal_500(const char* filename = "data/hv1700_ch0_thr40_prod.root",
     const TString brChg = ResolveAnalBranch(tree, "Charge", targetCh);
     const TString brWaveDrop = Form("wDrop_Ch%d", targetCh);
     const TString brWaveTime = Form("wTime_Ch%d", targetCh);
-    const TString brPsd = Form("PsdRatio_Ch%d", targetCh);
-    const TString brQtot = Form("Qtotal_Ch%d", targetCh);
+    const TString brPsd = tree->GetBranch(Form("PsdRatioLong_Ch%d", targetCh))
+        ? Form("PsdRatioLong_Ch%d", targetCh)
+        : Form("PsdRatio_Ch%d", targetCh);
+    const TString brQtot = tree->GetBranch(Form("QtotalLong_Ch%d", targetCh))
+        ? Form("QtotalLong_Ch%d", targetCh)
+        : Form("Qtotal_Ch%d", targetCh);
+    const TString brClip = Form("IsClipped_Ch%d", targetCh);
+    const bool hasClip = (tree->GetBranch(brClip.Data()) != nullptr);
 
-    const double maxAmpAxis = 350.0;
-    const double maxChgAxis = 1800.0; // 1800 ADC*sample (~44 pC) covers 60Co Compton continuum & edge
+    const double maxAmpAxis = ComputeAutoAxisMax(tree, brAmp.Data(), 0.996, 150.0, 4200.0);
+    const double maxChgAxis = ComputeAutoAxisMax(tree, brChg.Data(), 0.996, 400.0, 1.0e8);
 
-    TCanvas* c1 = new TCanvas("c1", Form("Channel %d Comprehensive 60Co Source Analysis", targetCh), 1450, 920);
+    TCanvas* c1 = new TCanvas("c1", Form("Channel %d Comprehensive Offline Analysis", targetCh), 1450, 920);
     c1->Divide(2, 2);
 
     // 1. Waveform Persistence (if -w saved) or 2D Charge-Comparison PSD fallback
@@ -102,14 +144,17 @@ void offline_anal_500(const char* filename = "data/hv1700_ch0_thr40_prod.root",
                         brWaveDrop.Data(), brWaveTime.Data(), ndp, maxTime, maxAmpAxis),
                    "Entry$ < 25000", "colz");
         if (TH2F* hWave2D = dynamic_cast<TH2F*>(gDirectory->Get("hWave2D"))) {
-            hWave2D->SetTitle(Form("1. 2D Waveform Persistence (Ch %d, ^{60}Co #gamma Source);Time (ns);Voltage Drop (ADC)", targetCh));
+            hWave2D->SetTitle(Form("1. 2D Waveform Persistence (Ch %d);Time (ns);Voltage Drop (ADC)", targetCh));
             hWave2D->SetStats(0);
         }
     } else if (tree->GetBranch(brPsd) && tree->GetBranch(brQtot)) {
-        tree->Draw(Form("%s:%s>>hPsd2D(200, 0, %f, 120, 0.0, 1.0)",
-                        brPsd.Data(), brQtot.Data(), maxChgAxis), "", "colz");
+        const double maxQtotAxis = ComputeAutoAxisMax(tree, brQtot.Data(), 0.996, 400.0, 1.0e8);
+        const TCut psdCut = hasClip ? TCut(Form("!%s", brClip.Data())) : TCut("");
+        tree->Draw(Form("%s:%s>>hPsd2D(200, 0, %f, 120, 0.0, 0.8)",
+                        brPsd.Data(), brQtot.Data(), maxQtotAxis), psdCut, "colz");
         if (TH2F* hPsd2D = dynamic_cast<TH2F*>(gDirectory->Get("hPsd2D"))) {
-            hPsd2D->SetTitle(Form("1. Charge-Comparison PSD (Ch %d);Q_{total} (ADC*sample);Q_{tail} / Q_{total}", targetCh));
+            hPsd2D->SetTitle(Form("1. Charge-Comparison PSD (Ch %d%s);Q_{total} (ADC*sample);Q_{tail} / Q_{total}",
+                                   targetCh, hasClip ? ", Unclipped" : ""));
             hPsd2D->SetStats(0);
         }
     }
@@ -120,7 +165,7 @@ void offline_anal_500(const char* filename = "data/hv1700_ch0_thr40_prod.root",
     gPad->SetLogy();
     tree->Draw(Form("%s>>hAmp(160, 0, %f)", brAmp.Data(), maxAmpAxis), "", "HIST");
     if (TH1F* hAmp = dynamic_cast<TH1F*>(gDirectory->Get("hAmp"))) {
-        hAmp->SetTitle(Form("2. Pulse Amplitude Distribution (Ch %d, ^{60}Co);Amplitude (ADC) [1 ADC = 0.610 mV];Counts", targetCh));
+        hAmp->SetTitle(Form("2. Pulse Amplitude Distribution (Ch %d);Amplitude (ADC) [1 ADC = 0.610 mV];Counts", targetCh));
         hAmp->SetLineColor(kAzure + 2);
         hAmp->SetFillColor(kAzure - 9);
         hAmp->SetFillStyle(1001);
@@ -139,7 +184,7 @@ void offline_anal_500(const char* filename = "data/hv1700_ch0_thr40_prod.root",
     tree->Draw(Form("%s>>hChargeRaw(160, 0, %f)", brChg.Data(), maxChgAxis), "", "HIST");
     TH1F* hChargeRaw = dynamic_cast<TH1F*>(gDirectory->Get("hChargeRaw"));
     if (hChargeRaw) {
-        hChargeRaw->SetTitle(Form("3. ^{60}Co Compton Charge Spectrum (Raw vs Amp > %.0f ADC);Integral Charge (ADC*sample) [1 ADC*s = 0.0244 pC];Counts", ampCut));
+        hChargeRaw->SetTitle(Form("3. Charge Spectrum (Raw vs Amp > %.0f ADC);Integral Charge (ADC*sample) [1 ADC*s = 0.0244 pC];Counts", ampCut));
         hChargeRaw->SetLineColor(kGray + 2);
         hChargeRaw->SetFillColor(kGray + 1);
         hChargeRaw->SetFillStyle(3004);
@@ -154,8 +199,8 @@ void offline_anal_500(const char* filename = "data/hv1700_ch0_thr40_prod.root",
         hChargeCut->SetFillStyle(1001);
     }
 
-    TLegend* leg = new TLegend(0.38, 0.74, 0.72, 0.88);
-    if (hChargeRaw) leg->AddEntry(hChargeRaw, "All Triggered Events (THR = 30 ADC)", "f");
+    TLegend* leg = new TLegend(0.42, 0.74, 0.88, 0.88);
+    if (hChargeRaw) leg->AddEntry(hChargeRaw, "All Triggered Events", "f");
     if (hChargeCut) leg->AddEntry(hChargeCut, Form("Selected Physics Cut (Amp > %.0f ADC)", ampCut), "f");
     leg->Draw();
 

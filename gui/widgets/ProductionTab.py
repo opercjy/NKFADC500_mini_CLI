@@ -1,8 +1,9 @@
+from collections import deque
 import os
 import re
 import shutil
 from datetime import datetime
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QTimer, Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QFileDialog,
@@ -23,9 +24,18 @@ from widgets.path_controller import PathControllerWidget
 
 def extract_run_number_from_filename(filename: str) -> int:
     stem = os.path.splitext(os.path.basename(filename))[0]
-    m = re.match(r"^.+?_(\d+)(?:_(?:thr\d+|\d{3}))?$", stem, re.IGNORECASE)
-    if m:
-        return int(m.group(1))
+    m_date = re.match(r"^\d{8}_(\d+)_.*$", stem, re.IGNORECASE)
+    if m_date:
+        return int(m_date.group(1))
+    m_sub = re.match(r"^.+?_(\d+)_(\d{3})$", stem, re.IGNORECASE)
+    if m_sub:
+        return int(m_sub.group(1)) * 1000 + int(m_sub.group(2))
+    m_thr = re.match(r"^.+?_(\d+)_thr(\d+)$", stem, re.IGNORECASE)
+    if m_thr:
+        return int(m_thr.group(1)) * 1000 + (int(m_thr.group(2)) % 1000)
+    m_std = re.match(r"^.+?_(\d+)$", stem, re.IGNORECASE)
+    if m_std:
+        return int(m_std.group(1))
     nums = re.findall(r"\d+", stem)
     return int(nums[-1]) if nums else 0
 
@@ -43,6 +53,7 @@ class ProductionTab(QWidget):
         self.is_interactive_run = False
         self.final_stats = {"events": 0, "speed": 0.0}
         self.current_out_file = ""
+        self._auto_queue = deque()
 
         self.prod_manager = ProcessManager(self)
         self.prod_manager.log_signal.connect(lambda msg, is_err: self.sig_log.emit(msg, is_err))
@@ -130,7 +141,17 @@ class ProductionTab(QWidget):
     def run_auto_batch(self, filepath: str, save_waveform: bool = True):
         if not filepath or not os.path.exists(filepath):
             return
-        self.input_file.setText(os.path.abspath(filepath))
+        abs_fp = os.path.abspath(filepath)
+        if self.prod_manager.is_running():
+            item = (abs_fp, bool(save_waveform))
+            if item not in self._auto_queue:
+                self._auto_queue.append(item)
+                self.sig_log.emit(
+                    f"<span style='color:#0072B2; font-weight:bold;'>[AUTO-QUEUE] Queued ROOT production for {os.path.basename(abs_fp)}</span>",
+                    False,
+                )
+            return
+        self.input_file.setText(abs_fp)
         self.chk_wave.setChecked(save_waveform)
         self.run_batch()
 
@@ -227,6 +248,10 @@ class ProductionTab(QWidget):
             )
             self.sig_prod_finished.emit()
             self.start_time = None
+
+        if not is_running and self._auto_queue:
+            next_fp, next_wf = self._auto_queue.popleft()
+            QTimer.singleShot(50, lambda fp=next_fp, wf=next_wf: self.run_auto_batch(fp, wf))
 
     def force_abort(self):
         self.prod_manager.stop_process()

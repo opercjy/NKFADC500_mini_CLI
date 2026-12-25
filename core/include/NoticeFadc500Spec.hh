@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -108,6 +109,8 @@ struct DecodedPacketHeader {
     uint32_t tcb_trig_num = 0;       // Global TCB trigger number (bytes 7..10 * 4)
     uint32_t local_trig_num = 0;     // Local FPGA trigger number (bytes 17..20 * 4)
     uint32_t trigger_pattern = 0;    // Local trigger pattern bitmask (bytes 21..24 * 4)
+    uint64_t tcb_coarse_us = 0;      // Raw 24-bit external TCB coarse counter (1 us ticks)
+    uint64_t tcb_fine_ns = 0;        // External TCB fine offset (8 ns ticks)
     uint64_t tcb_trig_time_ns = 0;   // External TCB timestamp (24-bit coarse * 1000 ns + 8-bit fine * 8 ns)
     uint64_t local_trig_time_ns = 0; // Local FPGA 48-bit coarse * 1000 ns + 8-bit fine * 8 ns
     uint64_t best_trig_time_ns = 0;  // Prefers 48-bit monotonic local FPGA clock when non-zero
@@ -147,6 +150,8 @@ inline DecodedPacketHeader DecodeHeader128(const unsigned char* h) {
         static_cast<uint64_t>(h[48]) |
         (static_cast<uint64_t>(h[52]) << 8) |
         (static_cast<uint64_t>(h[56]) << 16);
+    d.tcb_coarse_us = tcb_coarse_us;
+    d.tcb_fine_ns = tcb_fine_ns;
     d.tcb_trig_time_ns = tcb_fine_ns + tcb_coarse_us * 1000ULL;
 
     d.mid = h[60];
@@ -184,6 +189,109 @@ inline DecodedPacketHeader DecodeHeader128(const unsigned char* h) {
         (d.channel_ids[0] == 1 && d.channel_ids[1] == 2 && d.channel_ids[2] == 3 && d.channel_ids[3] == 4) ||
         (d.channel_ids[0] == 0 && d.channel_ids[1] == 0 && d.channel_ids[2] == 0 && d.channel_ids[3] == 0);
     return d;
+}
+
+// Track 24-bit TCB coarse counter wrap-around (every 2^24 us = 16.777216 s) into monotonic 64-bit ns
+struct TcbTimestampUnwrapper {
+    static constexpr uint64_t kCoarseWrapUs = (1ULL << 24);
+    static constexpr uint64_t kHalfWrapUs   = (1ULL << 23);
+
+    bool initialized = false;
+    uint64_t prev_coarse_us = 0;
+    uint64_t epoch = 0;
+
+    uint64_t UnwrapNs(uint64_t coarse_us, uint64_t fine_ns) {
+        const uint64_t masked = coarse_us & (kCoarseWrapUs - 1ULL);
+        if (!initialized) {
+            initialized = true;
+            prev_coarse_us = masked;
+        } else {
+            if (masked + kHalfWrapUs < prev_coarse_us) {
+                ++epoch;
+            }
+            prev_coarse_us = masked;
+        }
+        return (epoch * kCoarseWrapUs + masked) * 1000ULL + fine_ns;
+    }
+
+    void Reset() {
+        initialized = false;
+        prev_coarse_us = 0;
+        epoch = 0;
+    }
+};
+
+// Linear interpolation of baseline-subtracted waveform amplitude at arbitrary time t_ns
+inline double EvalWaveDropAtNs(const std::vector<double>& drop, double dt_ns, double t_ns) {
+    const int n = static_cast<int>(drop.size());
+    if (n <= 0 || dt_ns <= 0.0) return 0.0;
+    if (n == 1 || t_ns <= 0.0) return drop[0];
+    const double maxT = static_cast<double>(n - 1) * dt_ns;
+    if (t_ns >= maxT) return drop[n - 1];
+    const double pos = t_ns / dt_ns;
+    const int idx = std::clamp(static_cast<int>(pos), 0, n - 2);
+    const double frac = pos - static_cast<double>(idx);
+    return drop[idx] + frac * (drop[idx + 1] - drop[idx]);
+}
+
+// Compute sub-sample 50% Digital Constant-Fraction Discriminator (CFD) time in ns along the rising edge
+inline bool ComputeDigitalCfd50Ns(
+    const std::vector<double>& drop,
+    int maxIdx,
+    double maxAmp,
+    double dt_ns,
+    double& outCfdNs)
+{
+    const double safeDt = (dt_ns > 0.0) ? dt_ns : 2.0;
+    const int n = static_cast<int>(drop.size());
+    if (n <= 0 || maxAmp <= 0.0 || maxIdx <= 0) {
+        outCfdNs = static_cast<double>(std::max(0, maxIdx)) * safeDt;
+        return false;
+    }
+    const int clampedMax = std::min(maxIdx, n - 1);
+    const double halfAmp = 0.5 * maxAmp;
+    const int lookbackPts = std::max(15, static_cast<int>(std::llround(60.0 / safeDt)));
+    const int minIdx = std::max(1, clampedMax - lookbackPts);
+
+    for (int k = clampedMax; k >= minIdx; --k) {
+        const double vPrev = drop[k - 1];
+        const double vCurr = drop[k];
+        if (vPrev <= halfAmp && vCurr >= halfAmp) {
+            const double denom = vCurr - vPrev;
+            const double frac = (denom > 1e-12) ? std::clamp((halfAmp - vPrev) / denom, 0.0, 1.0) : 0.0;
+            outCfdNs = (static_cast<double>(k - 1) + frac) * safeDt;
+            return true;
+        }
+    }
+
+    outCfdNs = static_cast<double>(clampedMax) * safeDt;
+    return false;
+}
+
+// Integrate signed baseline-subtracted waveform over [t_start_ns, t_end_ns] using 0.25-sample midpoint rule
+// Returns exact (ADC * sample) units with zero rectification noise bias
+inline double IntegrateSubsampleAdcSamples(
+    const std::vector<double>& drop,
+    double dt_ns,
+    double t_start_ns,
+    double t_end_ns)
+{
+    const int n = static_cast<int>(drop.size());
+    if (n < 2 || dt_ns <= 0.0 || t_end_ns <= t_start_ns) return 0.0;
+    const double a = std::max(0.0, t_start_ns);
+    const double b = std::min(static_cast<double>(n - 1) * dt_ns, t_end_ns);
+    if (b <= a) return 0.0;
+
+    const double targetSubStep = 0.25 * dt_ns;
+    const int nSteps = std::max(1, static_cast<int>(std::ceil((b - a) / targetSubStep)));
+    const double stepNs = (b - a) / static_cast<double>(nSteps);
+
+    double sum = 0.0;
+    for (int s = 0; s < nSteps; ++s) {
+        const double tMid = a + (static_cast<double>(s) + 0.5) * stepNs;
+        sum += EvalWaveDropAtNs(drop, dt_ns, tMid);
+    }
+    return sum * (stepNs / dt_ns);
 }
 
 // Compute safe pre-trigger baseline sample count from DLY and dt_ns without overlapping the leading edge

@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
@@ -59,13 +60,44 @@ int main(int argc, char** argv) {
     };
 
     int opt = 0;
+    auto parseIntArg = [](const char* s, const char* flag, int& out) -> bool {
+        try {
+            size_t pos = 0;
+            const std::string str(s ? s : "");
+            out = std::stoi(str, &pos, 0);
+            if (pos != str.size()) {
+                ELog::Print(ELog::FATAL, Form("Invalid integer value '%s' for %s", str.c_str(), flag));
+                return false;
+            }
+            return true;
+        } catch (...) {
+            ELog::Print(ELog::FATAL, Form("Invalid integer value '%s' for %s", s ? s : "", flag));
+            return false;
+        }
+    };
+
     while ((opt = getopt_long(argc, argv, "f:o:n:t:T:h", long_options, nullptr)) != -1) {
         switch (opt) {
             case 'f': configFile = optarg; break;
             case 'o': outFile = optarg; break;
-            case 'n': maxEvents = std::max(0, std::atoi(optarg)); break;
-            case 't': maxTime = std::max(0, std::atoi(optarg)); break;
-            case 'T': thrOverride = std::clamp(std::atoi(optarg), 0, NoticeFadc500Spec::kMaxThrPeakSum); break;
+            case 'n': {
+                int v = 0;
+                if (!parseIntArg(optarg, "-n/--events", v)) return 1;
+                maxEvents = std::max(0, v);
+                break;
+            }
+            case 't': {
+                int v = 0;
+                if (!parseIntArg(optarg, "-t/--time", v)) return 1;
+                maxTime = std::max(0, v);
+                break;
+            }
+            case 'T': {
+                int v = 0;
+                if (!parseIntArg(optarg, "--thr", v)) return 1;
+                thrOverride = std::clamp(v, 0, NoticeFadc500Spec::kMaxThrPeakSum);
+                break;
+            }
             case 'h': PrintUsage(argv[0]); return 0;
             default:  PrintUsage(argv[0]); return 1;
         }
@@ -98,7 +130,7 @@ int main(int argc, char** argv) {
     }
 
     // Apply optional CLI threshold override (used by GUI Threshold Auto Scan)
-    int appliedThrLog = thrOverride;
+    std::array<int, NoticeFadc500Spec::kNumChannels> appliedThrPerCh = {0, 0, 0, 0};
     if (thrOverride >= 0) {
         if (thrOverride < NoticeFadc500Spec::kMinThrHeight) {
             ELog::Print(ELog::WARNING, "--thr=0 causes continuous noise trigger lockup; clamped to 1.");
@@ -112,10 +144,14 @@ int main(int argc, char** argv) {
                     : NoticeFadc500Spec::kMaxThrHeight;
                 const int clamped = std::clamp(thrOverride, NoticeFadc500Spec::kMinThrHeight, maxThr);
                 bd->SetTHR(ch, clamped);
-                appliedThrLog = clamped;
+                if (b == 0 && ch < NoticeFadc500Spec::kNumChannels) {
+                    appliedThrPerCh[ch] = clamped;
+                }
             }
         }
-        ELog::Print(ELog::INFO, Form("Applied CLI threshold override: THR = %d on all channels.", appliedThrLog));
+        ELog::Print(ELog::INFO,
+            Form("Applied CLI threshold override: THR = [%d, %d, %d, %d].",
+                 appliedThrPerCh[0], appliedThrPerCh[1], appliedThrPerCh[2], appliedThrPerCh[3]));
     }
 
     // Ensure output parent directory exists before hardware init & DAQ start
@@ -134,7 +170,9 @@ int main(int argc, char** argv) {
         std::filesystem::copy_file(configFile, backupCfgPath, std::filesystem::copy_options::overwrite_existing);
         if (thrOverride >= 0) {
             std::ofstream ofs(backupCfgPath, std::ios::app);
-            ofs << "\n# CLI/Scan Threshold Override\nTHR " << appliedThrLog << "\n";
+            ofs << "\n# CLI/Scan Threshold Override\nTHR "
+                << appliedThrPerCh[0] << " " << appliedThrPerCh[1] << " "
+                << appliedThrPerCh[2] << " " << appliedThrPerCh[3] << "\n";
         }
 
         std::filesystem::path cfgRootPath = outPath;

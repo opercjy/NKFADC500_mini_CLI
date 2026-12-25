@@ -188,7 +188,7 @@ class HvChannelState:
 
     @property
     def is_on(self) -> bool:
-        return bool(self.status_bits & CaenStatusBits.ON) or self.pw
+        return bool(self.status_bits & (CaenStatusBits.ON | CaenStatusBits.RAMP_UP | CaenStatusBits.RAMP_DOWN)) or self.pw
 
     @property
     def status_text(self) -> str:
@@ -372,7 +372,9 @@ class CaenHvWrapperBackend(AbstractHvBackend):
                         ch_obj.imon = float(imon_vals[idx])
                     if idx < len(stat_vals) and stat_vals[idx] is not None:
                         ch_obj.status_bits = int(stat_vals[idx])
-                        ch_obj.pw = bool(ch_obj.status_bits & (CaenStatusBits.ON | CaenStatusBits.RAMP_UP))
+                        ch_obj.pw = bool(ch_obj.status_bits & (CaenStatusBits.ON | CaenStatusBits.RAMP_UP)) and not bool(
+                            ch_obj.status_bits & CaenStatusBits.RAMP_DOWN
+                        )
             except Exception:
                 pass
 
@@ -457,8 +459,35 @@ class CaenAsciiProtocolBackend(AbstractHvBackend):
     def _send_ascii_cmd(self, cmd_str: str) -> str:
         payload = (cmd_str.strip() + "\r\n").encode("ascii")
         if self._sock is not None:
+            # Drain stale unread bytes before issuing a synchronous request/response query
+            prev_timeout = self._sock.gettimeout()
+            try:
+                self._sock.settimeout(0.0)
+                while True:
+                    try:
+                        stale = self._sock.recv(512)
+                        if not stale:
+                            break
+                    except (BlockingIOError, OSError):
+                        break
+            finally:
+                self._sock.settimeout(prev_timeout)
+
             self._sock.sendall(payload)
-            return self._sock.recv(512).decode("ascii", errors="ignore").strip()
+            chunks = bytearray()
+            deadline = time.monotonic() + (prev_timeout if prev_timeout and prev_timeout > 0 else 1.2)
+            while time.monotonic() < deadline:
+                try:
+                    part = self._sock.recv(256)
+                except socket.timeout:
+                    break
+                if not part:
+                    break
+                chunks.extend(part)
+                if b"\n" in chunks or b"\r" in chunks:
+                    break
+            text = chunks.decode("ascii", errors="ignore")
+            return text.splitlines()[0].strip() if text.splitlines() else text.strip()
         if self._serial_fp is not None:
             self._serial_fp.write(payload)
             return self._serial_fp.readline(512).decode("ascii", errors="ignore").strip()
@@ -535,7 +564,9 @@ class CaenAsciiProtocolBackend(AbstractHvBackend):
                     ch_obj.imon = ri
                 if rs is not None:
                     ch_obj.status_bits = int(rs)
-                    ch_obj.pw = bool(ch_obj.status_bits & (CaenStatusBits.ON | CaenStatusBits.RAMP_UP))
+                    ch_obj.pw = bool(ch_obj.status_bits & (CaenStatusBits.ON | CaenStatusBits.RAMP_UP)) and not bool(
+                        ch_obj.status_bits & CaenStatusBits.RAMP_DOWN
+                    )
             except Exception:
                 pass
 

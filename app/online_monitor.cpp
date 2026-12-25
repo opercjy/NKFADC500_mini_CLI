@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <iostream>
@@ -116,11 +117,13 @@ int main(int argc, char** argv) {
 
     unsigned char header[128];
     unsigned int liveEventID = 0;
+    unsigned int lastUpdateEventID = 0;
     auto run_start_time = std::chrono::steady_clock::now();
     auto last_update = run_start_time;
 
     std::vector<unsigned char> payload;
     std::vector<uint16_t> wave[4];
+    std::vector<double> sigBuf;
 
     while (true) {
         if (!gROOT->GetListOfCanvases()->FindObject("c1")) {
@@ -140,6 +143,7 @@ int main(int argc, char** argv) {
                     }
                     c1->Update();
                     liveEventID = 0;
+                    lastUpdateEventID = 0;
                 }
             }
         }
@@ -161,6 +165,7 @@ int main(int argc, char** argv) {
             }
             c1->Update();
             liveEventID = 0;
+            lastUpdateEventID = 0;
             continue;
         }
 
@@ -213,11 +218,14 @@ int main(int argc, char** argv) {
         }
 
         const double dt_ns = streamCfg.dt_ns;
+        const int prePts = std::max(1, static_cast<int>(std::llround(10.0 / dt_ns)));
+        const int postPts = std::max(2, static_cast<int>(std::llround(120.0 / dt_ns)));
         double bsl[4] = {0.0, 0.0, 0.0, 0.0};
         double minV[4] = {99999.0, 99999.0, 99999.0, 99999.0};
         double maxV[4] = {-99999.0, -99999.0, -99999.0, -99999.0};
         double peakAmp[4] = {0.0, 0.0, 0.0, 0.0};
 
+        sigBuf.resize(num_samples);
         for (int i = 0; i < 4; i++) {
             double bslSum = 0.0;
             const int nPed = NoticeFadc500Spec::ComputeBaselineSamples(
@@ -226,7 +234,8 @@ int main(int argc, char** argv) {
             bsl[i] = (nPed > 0) ? (bslSum / static_cast<double>(nPed)) : 0.0;
 
             const int pol = streamCfg.polarity[i];
-            double chargeNs = 0.0;
+            int peakIdx = 0;
+            double maxSig = -9999.0;
             for (int pt = 0; pt < num_samples; pt++) {
                 const uint16_t val = wave[i][pt];
                 if (val > maxV[i]) maxV[i] = val;
@@ -234,8 +243,20 @@ int main(int argc, char** argv) {
                 const double sig = (pol == 0)
                     ? (bsl[i] - static_cast<double>(val))
                     : (static_cast<double>(val) - bsl[i]);
-                if (sig > peakAmp[i]) peakAmp[i] = sig;
-                if (sig > 0.0) chargeNs += sig * dt_ns;
+                sigBuf[pt] = sig;
+                if (sig > maxSig) {
+                    maxSig = sig;
+                    peakIdx = pt;
+                }
+            }
+            peakAmp[i] = maxSig;
+
+            // Unbiased signed charge over local pulse window [peak - 10 ns, peak + 120 ns]
+            const int qStart = std::max(0, peakIdx - prePts);
+            const int qEnd = std::min(num_samples - 1, peakIdx + postPts);
+            double chargeNs = 0.0;
+            for (int pt = qStart; pt <= qEnd; ++pt) {
+                chargeNs += sigBuf[pt] * dt_ns;
             }
             const bool chTriggered = ((hdr.trigger_pattern & (0xFU << (i * 4))) != 0U) || (hdr.trigger_pattern == 0U);
             if (chargeNs > 0.0 && chTriggered) hSpec[i]->Fill(chargeNs);
@@ -245,8 +266,9 @@ int main(int argc, char** argv) {
         const double elapsed = std::chrono::duration<double>(now - last_update).count();
 
         if (elapsed > 0.2) {
-            const double totalRunSec = std::max(0.001, std::chrono::duration<double>(now - run_start_time).count());
-            const double avgRateHz = static_cast<double>(liveEventID) / totalRunSec;
+            const unsigned int deltaEvts = (liveEventID >= lastUpdateEventID) ? (liveEventID - lastUpdateEventID) : liveEventID;
+            const double instRateHz = static_cast<double>(deltaEvts) / elapsed;
+            lastUpdateEventID = liveEventID;
             const double xMaxNs = num_samples * dt_ns;
             for (int i = 0; i < 4; i++) {
                 if (hWave[i]->GetNbinsX() != num_samples ||
@@ -262,7 +284,7 @@ int main(int argc, char** argv) {
                 if (margin < 10.0) margin = 10.0;
                 hWave[i]->GetYaxis()->SetRangeUser(minV[i] - margin, maxV[i] + margin);
                 hWave[i]->SetTitle(Form("Ch %d Live (Evt %u | Amp %.1f ADC | %.1f Hz);Time (ns);ADC Count",
-                                        i, liveEventID, peakAmp[i], avgRateHz));
+                                        i, liveEventID, peakAmp[i], instRateHz));
 
                 lBase[i]->SetX1(0.0);
                 lBase[i]->SetY1(bsl[i]);
